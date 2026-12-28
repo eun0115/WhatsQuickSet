@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# dell5323-run-button3 — Ultra-low-latency runner for Dedicated Physical Button 3
+# Pure bash hot path (zero Python startup on built-ins) bound to KEY_PROG3 / XF86Launch3.
+# Triggers the instant floating Icon OSD (dell5323-osd) matching the configured
+# Instant Launch action, with 1.5 s CloseNotification fallback if OSD isn't running.
+set -euo pipefail
+
+USER_CONFIG_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/dell5323-buttons.conf"
+SYSTEM_CONFIG_PATH="/etc/dell5323-buttons.conf"
+
+# Never fall back to world-writable /tmp for predictable runtime files
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+    RUNTIME_DIR="$XDG_RUNTIME_DIR"
+else
+    RUNTIME_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/dell5323-runtime"
+    mkdir -p -m 0700 "$RUNTIME_DIR"
+fi
+
+LOCK_FILE="$RUNTIME_DIR/dell5323-button3.lock"
+STAMP_FILE="$RUNTIME_DIR/dell5323-button3.stamp"
+NID_FILE="$RUNTIME_DIR/dell5323-button3.nid"
+OSD_FIFO="$RUNTIME_DIR/dell5323-osd.fifo"
+OSD_PID_FILE="$RUNTIME_DIR/dell5323-osd.pid"
+
+# Defensive non-blocking lock + 200 ms cooldown so a stuck/repeating key can NEVER fork-bomb
+exec 8>"$LOCK_FILE"
+if command -v flock >/dev/null 2>&1; then
+    flock -n 8 || exit 0
+fi
+now_ms="$(date +%s%3N 2>/dev/null || echo 0)"
+if [ "$now_ms" != "0" ] && [ -r "$STAMP_FILE" ]; then
+    last_ms="$(cat "$STAMP_FILE" 2>/dev/null || echo 0)"
+    if [[ "$last_ms" =~ ^[0-9]+$ ]] && (( now_ms - last_ms < 200 )); then
+        exit 0
+    fi
+fi
+[ "$now_ms" != "0" ] && printf '%s\n' "$now_ms" > "$STAMP_FILE"
+
+# Instant (<1 ms) floating Icon OSD popup via dell5323-osd FIFO; falls back to
+# 1.5 s auto-closing notification only if dell5323-osd is not running.
+show_feedback() {
+    local icon="$1" label="$2" title="${3:-Instant Launch}"
+
+    if [ -p "$OSD_FIFO" ] && [ -r "$OSD_PID_FILE" ]; then
+        local opid=""
+        read -r opid < "$OSD_PID_FILE" || true
+        if [[ "$opid" =~ ^[0-9]+$ ]] && kill -0 "$opid" 2>/dev/null; then
+            printf '%s|%s|1500\n' "$icon" "$label" > "$OSD_FIFO" 2>/dev/null && return 0
+        fi
+    fi
+
+    local prev_id="" nid=""
+    [ -r "$NID_FILE" ] && read -r prev_id < "$NID_FILE" || true
+    if command -v notify-send >/dev/null 2>&1; then
+        local replace_args=()
+        [[ "$prev_id" =~ ^[0-9]+$ ]] && replace_args=(-r "$prev_id")
+        nid="$(timeout 1 notify-send -p "${replace_args[@]}" \
+            -a "Dell 5323 Buttons" -i "$icon" \
+            -t 1500 -h boolean:transient:true \
+            "$title" "$label" 2>/dev/null || true)"
+    fi
+    if [[ "$nid" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$nid" > "$NID_FILE"
+        (
+            sleep 1.5
+            cur_id=""
+            [ -r "$NID_FILE" ] && read -r cur_id < "$NID_FILE" || true
+            if [ "$cur_id" = "$nid" ] && command -v gdbus >/dev/null 2>&1; then
+                timeout 1 gdbus call --session \
+                    --dest org.freedesktop.Notifications \
+                    --object-path /org/freedesktop/Notifications \
+                    --method org.freedesktop.Notifications.CloseNotification "$nid" >/dev/null 2>&1 || true
+            fi
+        ) </dev/null >/dev/null 2>&1 8>&- &
+    fi
+}
+
+get_action() {
+    local action="toggle-mic-mute" f val
+    for f in "$SYSTEM_CONFIG_PATH" "$USER_CONFIG_PATH"; do
+        [ -r "$f" ] || continue
+        val="$(awk '{
+            idx = index($0, "=")
+            if (idx > 0) {
+                k = tolower(substr($0, 1, idx - 1))
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+                if (k == "key_prog3") {
+                    v = substr($0, idx + 1)
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                    out = v
+                }
+            }
+        } END { if (out != "") print out }' "$f")"
+        [ -n "$val" ] && action="$val"
+    done
+    echo "$action"
+}
+
+# Launch custom user command safely via shlex.split (shell=False, zero bash -c injection)
+launch_custom_safely() {
+    local spec="$1"
+    python3 - "$spec" </dev/null >/dev/null 2>&1 8>&- <<'PYEOF' &
+import shlex, subprocess, sys
+try:
+    argv = shlex.split(sys.argv[1])
+except ValueError:
+    sys.exit(0)
+if argv:
+    try:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+PYEOF
+}
+
+toggle_mic_mute() {
+    if command -v wpctl >/dev/null 2>&1; then
+        timeout 1 wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle >/dev/null 2>&1 || true
+        if timeout 1 wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | grep -q "MUTED"; then
+            show_feedback "microphone-sensitivity-muted-symbolic" "Mic Muted" "Microphone"
+        else
+            show_feedback "microphone-sensitivity-high-symbolic" "Mic Live" "Microphone"
+        fi
+    elif command -v pactl >/dev/null 2>&1; then
+        timeout 1 pactl set-source-mute @DEFAULT_SOURCE@ toggle >/dev/null 2>&1 || true
+        if timeout 1 pactl get-source-mute @DEFAULT_SOURCE@ 2>/dev/null | grep -qi "yes"; then
+            show_feedback "microphone-sensitivity-muted-symbolic" "Mic Muted" "Microphone"
+        else
+            show_feedback "microphone-sensitivity-high-symbolic" "Mic Live" "Microphone"
+        fi
+    fi
+}
+
+toggle_speaker_mute() {
+    if command -v wpctl >/dev/null 2>&1; then
+        timeout 1 wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle >/dev/null 2>&1 || true
+        if timeout 1 wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null | grep -q "MUTED"; then
+            show_feedback "audio-volume-muted-symbolic" "Audio Muted" "Audio Output"
+        else
+            show_feedback "audio-volume-high-symbolic" "Audio Live" "Audio Output"
+        fi
+    elif command -v pactl >/dev/null 2>&1; then
+        timeout 1 pactl set-sink-mute @DEFAULT_SINK@ toggle >/dev/null 2>&1 || true
+    fi
+}
+
+action="$(get_action)"
+case "${action,,}" in
+    ""|none)
+        exit 0
+        ;;
+    toggle-mic-mute)
+        toggle_mic_mute
+        ;;
+    toggle-speaker-mute)
+        toggle_speaker_mute
+        ;;
+    cycle-maxxaudio)
+        if command -v dell5323-audio-mode >/dev/null 2>&1; then
+            dell5323-audio-mode cycle </dev/null >/dev/null 2>&1 8>&- &
+        else
+            show_feedback "audio-speakers-symbolic" "Install MaxxAudio" "Dell MaxxAudio"
+        fi
+        ;;
+    open-button3-config)
+        show_feedback "preferences-system-symbolic" "Instant Launch" "Instant Launch"
+        command -v dell5323-button-config >/dev/null 2>&1 && dell5323-button-config </dev/null >/dev/null 2>&1 8>&- &
+        ;;
+    open-settings)
+        show_feedback "preferences-system-symbolic" "Settings" "Instant Launch"
+        for cmd in gnome-control-center systemsettings xfce4-settings-manager cinnamon-settings mate-control-center lxqt-config cosmic-settings; do
+            if command -v "$cmd" >/dev/null 2>&1; then
+                "$cmd" </dev/null >/dev/null 2>&1 8>&- &
+                break
+            fi
+        done
+        ;;
+    open-calculator|gnome-calculator)
+        show_feedback "accessories-calculator-symbolic" "Calculator" "Instant Launch"
+        for cmd in gnome-calculator kcalc galculator mate-calc qalculate-gtk xcalc; do
+            if command -v "$cmd" >/dev/null 2>&1; then
+                "$cmd" </dev/null >/dev/null 2>&1 8>&- &
+                break
+            fi
+        done
+        ;;
+    open-terminal|x-terminal-emulator)
+        show_feedback "utilities-terminal-symbolic" "Terminal" "Instant Launch"
+        for cmd in "${TERMINAL:-}" x-terminal-emulator ptyxis kgx gnome-terminal konsole xfce4-terminal mate-terminal lxterminal alacritty kitty foot wezterm xterm; do
+            if [ -n "$cmd" ] && command -v "$cmd" >/dev/null 2>&1; then
+                "$cmd" </dev/null >/dev/null 2>&1 8>&- &
+                break
+            fi
+        done
+        ;;
+    xdg-open\ *)
+        show_feedback "web-browser-symbolic" "Browser" "Instant Launch"
+        launch_custom_safely "$action"
+        ;;
+    *)
+        cmd_label="$(basename -- "${action%% *}")"
+        show_feedback "system-run-symbolic" "$cmd_label" "Instant Launch"
+        launch_custom_safely "$action"
+        ;;
+esac
